@@ -3,113 +3,103 @@ package nini22p.libraryparty_launcher
 import android.content.Context
 import android.net.Uri
 import java.io.File
-import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
 
 data class SaveSummary(
   val lastModifiedMs: Long?,
-  val saveDir: File,
+  val saveFile: File,
 )
 
 object SaveManager {
   private const val DEFAULT_USER_UID: String = "0123456789abcdeffedcba9876543210"
   private const val DEFAULT_TITLE_ID: String = "01006DE00A686000"
   private const val SLOT_SUBDIR: String = "0"
+  private const val SAVE_FILE_NAME: String = "file"
+  private const val MIN_SAVE_BYTES: Long = 1024L
+  private const val MAX_SAVE_BYTES: Long = 8L * 1024L * 1024L
 
   fun inspect(context: Context, knownGameId: String?): SaveSummary {
-    val dir = resolveSlotZeroDir(context, knownGameId)
-    val latest = collectFiles(dir).maxOfOrNull { it.lastModified() }?.takeIf { it > 0L }
-    return SaveSummary(lastModifiedMs = latest, saveDir = dir)
+    val file = resolveSaveFile(context, knownGameId)
+    val modified = if (file.isFile && file.length() > 0L) file.lastModified().takeIf { it > 0L } else null
+    return SaveSummary(lastModifiedMs = modified, saveFile = file)
   }
 
-  fun exportZip(
+  fun exportFile(
     context: Context,
     destUri: Uri,
     knownGameId: String?,
     onProgress: (detail: String, fraction: Float?) -> Unit = { _, _ -> },
-  ): Result<Int> = runCatching {
-    val saveDir = resolveSlotZeroDir(context, knownGameId)
-    val files = collectFiles(saveDir)
-    if (files.isEmpty()) error("当前 0 目录下没有可导出的存档文件")
+  ): Result<Unit> = runCatching {
+    val saveFile = resolveSaveFile(context, knownGameId)
+    if (!saveFile.isFile || saveFile.length() == 0L) error("当前 0 目录下没有可导出的 file 存档")
 
+    val totalBytes = saveFile.length()
+    onProgress("正在导出 file ...", 0f)
     val outStream = context.contentResolver.openOutputStream(destUri) ?: error("无法写入目标文件")
-    outStream.use { raw ->
-      ZipOutputStream(raw).use { zip ->
-        val rootPath = saveDir.canonicalPath
-        files.forEachIndexed { index, file ->
-          val rel = file.canonicalPath.removePrefix(rootPath).trimStart(File.separatorChar).replace('\\', '/')
-          onProgress(rel, index.toFloat() / files.size.toFloat())
-          zip.putNextEntry(ZipEntry(rel))
-          file.inputStream().use { input -> input.copyTo(zip, bufferSize = 64 * 1024) }
-          zip.closeEntry()
+    outStream.use { out ->
+      saveFile.inputStream().use { raw ->
+        val progressStream = ProgressInputStream(raw, totalBytes) { frac ->
+          onProgress("正在导出 file ...", frac)
         }
+        progressStream.copyTo(out, bufferSize = 64 * 1024)
       }
     }
     onProgress("导出完成", 1f)
-    files.size
   }
 
-  fun importZip(
+  fun importFile(
     context: Context,
     srcUri: Uri,
+    displayName: String?,
     knownGameId: String?,
     onProgress: (detail: String, fraction: Float?) -> Unit = { _, _ -> },
-  ): Result<Int> = runCatching {
-    val titleId = resolveTitleId(context, knownGameId)
-    val targetDir = resolveSlotZeroDir(context, titleId)
-    val parentDir = targetDir.parentFile ?: error("无法定位存档目录")
-    parentDir.mkdirs()
+  ): Result<Unit> = runCatching {
+    val leafName = displayName?.substringAfterLast('/')?.trim()
+    if (leafName != SAVE_FILE_NAME) {
+      error("请选择名为 file 的存档文件")
+    }
+    val totalBytes = LauncherPaths.queryFileSize(context, srcUri)
+    if (totalBytes in 0L until MIN_SAVE_BYTES || totalBytes > MAX_SAVE_BYTES) {
+      error("file 文件大小异常（$totalBytes 字节），请确认是否为有效存档")
+    }
 
-    val staging = File(parentDir, ".$SLOT_SUBDIR.importing")
-    if (staging.exists()) staging.deleteRecursively()
-    staging.mkdirs()
+    val targetFile = resolveSaveFile(context, knownGameId)
+    val targetDir = targetFile.parentFile ?: error("无法定位存档目录")
+    targetDir.mkdirs()
+    val stagingFile = File(targetDir, ".file.importing")
+    if (stagingFile.exists()) stagingFile.delete()
 
     try {
-      val stagingRootPath = staging.canonicalPath + File.separator
-      val totalZipBytes = LauncherPaths.queryFileSize(context, srcUri)
-      var currentFile = "正在解压存档..."
-      var lastFraction: Float? = if (totalZipBytes > 0L) 0f else null
-      onProgress(currentFile, lastFraction)
-
-      val inStream = context.contentResolver.openInputStream(srcUri) ?: error("无法打开存档压缩包")
+      onProgress("正在导入 file ...", if (totalBytes > 0L) 0f else null)
+      val inStream = context.contentResolver.openInputStream(srcUri) ?: error("无法读取所选 file 文件")
       inStream.use { raw ->
-        val progressStream = ProgressInputStream(raw, totalZipBytes) { frac ->
-          lastFraction = frac
-          onProgress(currentFile, frac)
+        val progressStream = ProgressInputStream(raw, totalBytes) { frac ->
+          onProgress("正在导入 file ...", frac)
         }
-        ZipInputStream(progressStream).use { zip ->
+        stagingFile.outputStream().use { out ->
+          var copied = 0L
+          val buffer = ByteArray(64 * 1024)
           while (true) {
-            val entry = zip.nextEntry ?: break
-            if (!entry.isDirectory) {
-              val entryName = entry.name.replace('\\', '/').trimStart('/')
-              val outFile = File(staging, entryName)
-              if (!outFile.canonicalPath.startsWith(stagingRootPath)) {
-                error("存档压缩包包含非法路径：$entryName")
-              }
-              currentFile = entryName.substringAfterLast('/')
-              onProgress(currentFile, lastFraction)
-              outFile.parentFile?.mkdirs()
-              outFile.outputStream().use { out -> zip.copyTo(out, bufferSize = 64 * 1024) }
-            }
-            zip.closeEntry()
+            val read = progressStream.read(buffer)
+            if (read <= 0) break
+            copied += read
+            if (copied > MAX_SAVE_BYTES) error("file 文件超过 8 MiB 上限，已中止导入")
+            out.write(buffer, 0, read)
           }
         }
       }
 
-      onProgress("正在写入存档...", 1f)
-      val effectiveRoot = unwrapWrapperDir(staging, titleId)
-      val importedCount = collectFiles(effectiveRoot).size
-      if (importedCount == 0) error("压缩包中没有找到存档文件")
-
-      if (targetDir.exists()) targetDir.deleteRecursively()
-      if (!effectiveRoot.renameTo(targetDir)) {
-        effectiveRoot.copyRecursively(targetDir, overwrite = true)
+      if (stagingFile.length() < MIN_SAVE_BYTES) {
+        error("file 文件过小，不是有效存档")
       }
-      if (staging.exists()) staging.deleteRecursively()
-      importedCount
+
+      onProgress("正在写入存档...", 1f)
+      if (targetFile.exists()) targetFile.delete()
+      if (!stagingFile.renameTo(targetFile)) {
+        stagingFile.copyTo(targetFile, overwrite = true)
+        stagingFile.delete()
+      }
     } catch (e: Throwable) {
-      staging.deleteRecursively()
+      if (stagingFile.exists()) stagingFile.delete()
       throw e
     }
   }
@@ -123,45 +113,23 @@ object SaveManager {
     return existing ?: DEFAULT_TITLE_ID
   }
 
-  private fun resolveSlotZeroDir(context: Context, knownGameId: String?): File {
+  private fun resolveSaveFile(context: Context, knownGameId: String?): File {
     val titleId = resolveTitleId(context, knownGameId)
     val saveRoot = File(LauncherPaths.dataDir(context), "save")
 
     val existingGlobal = saveRoot
       .listFiles { f -> f.isDirectory && f.name.startsWith("user.") }
-      ?.map { File(it, "$titleId/$SLOT_SUBDIR") }
-      ?.firstOrNull { it.isDirectory && collectFiles(it).isNotEmpty() }
+      ?.map { File(it, "$titleId/$SLOT_SUBDIR/$SAVE_FILE_NAME") }
+      ?.firstOrNull { it.isFile && it.length() > 0L }
     if (existingGlobal != null) return existingGlobal
 
     val localSaveRoot = File(LauncherPaths.recompiledDir(context), "$titleId/${titleId}_data/save")
     val existingLocal = localSaveRoot
       .listFiles { f -> f.isDirectory && (f.name.startsWith("user.") || f.name == "user") }
-      ?.map { File(it, SLOT_SUBDIR) }
-      ?.firstOrNull { it.isDirectory && collectFiles(it).isNotEmpty() }
+      ?.map { File(it, "$SLOT_SUBDIR/$SAVE_FILE_NAME") }
+      ?.firstOrNull { it.isFile && it.length() > 0L }
     if (existingLocal != null) return existingLocal
 
-    return File(saveRoot, "user.$DEFAULT_USER_UID/$titleId/$SLOT_SUBDIR")
-  }
-
-  private fun unwrapWrapperDir(dir: File, titleId: String): File {
-    var current = dir
-    repeat(3) {
-      val entries = current.listFiles() ?: return current
-      if (entries.size != 1 || !entries[0].isDirectory) return current
-      val child = entries[0]
-      val name = child.name
-      val isWrapper = name == SLOT_SUBDIR ||
-        name.equals(titleId, ignoreCase = true) ||
-        name.equals("save", ignoreCase = true) ||
-        name.startsWith("user.", ignoreCase = true)
-      if (!isWrapper) return current
-      current = child
-    }
-    return current
-  }
-
-  private fun collectFiles(dir: File): List<File> {
-    if (!dir.isDirectory) return emptyList()
-    return dir.walkTopDown().filter { it.isFile && !it.name.startsWith(".") }.toList()
+    return File(saveRoot, "user.$DEFAULT_USER_UID/$titleId/$SLOT_SUBDIR/$SAVE_FILE_NAME")
   }
 }

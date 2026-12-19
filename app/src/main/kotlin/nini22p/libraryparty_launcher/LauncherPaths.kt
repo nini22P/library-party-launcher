@@ -7,9 +7,11 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.system.Os
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.RandomAccessFile
 
 sealed interface ResolvedPathResult {
   data class Readable(val path: String) : ResolvedPathResult
@@ -24,6 +26,10 @@ data class ProdKeysStatus(
 )
 
 object LauncherPaths {
+  private const val MAX_KEYS_BYTES: Long = 1024L * 1024L
+  private val BASE_GAME_EXTENSIONS: Set<String> = setOf("xci", "nsp")
+  private val UPDATE_EXTENSIONS: Set<String> = setOf("nsp")
+
   private val STORAGE_PREFIXES: List<String> = listOf(
     "/data/media/",
     "/mnt/user/0/emulated/",
@@ -151,9 +157,69 @@ object LauncherPaths {
     return validateProdKeysText(text)
   }
 
-  fun importProdKeys(context: Context, uri: Uri): Result<File> = runCatching {
-    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-      ?: error("无法读取所选文件")
+  fun validateGameDump(path: String, isUpdate: Boolean): String? {
+    val file = File(path)
+    val ext = file.extension.lowercase()
+    val allowed = if (isUpdate) UPDATE_EXTENSIONS else BASE_GAME_EXTENSIONS
+    if (ext !in allowed) {
+      val expected = if (isUpdate) ".nsp" else ".xci / .nsp"
+      return "文件格式不支持：请选择 $expected 文件"
+    }
+    if (!file.canRead()) return null // Permission banner handles unreadable files
+
+    val header = ByteArray(0x1104)
+    val read = runCatching {
+      RandomAccessFile(file, "r").use { raf ->
+        val toRead = minOf(header.size.toLong(), raf.length()).toInt()
+        if (toRead > 0) raf.readFully(header, 0, toRead)
+        toRead
+      }
+    }.getOrElse { return "无法读取文件头：${it.message}" }
+
+    val isPfs0 = read >= 4 && matchAscii(header, 0, "PFS0")
+    val isXci = (read >= 0x104 && (matchAscii(header, 0x100, "HEAD") || matchAscii(header, 0x100, "DXCI"))) ||
+      (read >= 0x1104 && (matchAscii(header, 0x1100, "HEAD") || matchAscii(header, 0x1100, "DXCI")))
+
+    return when {
+      isUpdate && !isPfs0 -> "所选更新文件头校验失败（不是有效的 NSP 文件）"
+      !isUpdate && ext == "nsp" && !isPfs0 -> "所选文件头校验失败（不是有效的 NSP 文件）"
+      !isUpdate && ext == "xci" && !isXci -> "所选文件头校验失败（不是有效的 XCI 卡带镜像）"
+      else -> null
+    }
+  }
+
+  private fun matchAscii(buf: ByteArray, offset: Int, magic: String): Boolean {
+    if (offset + magic.length > buf.size) return false
+    for (i in magic.indices) {
+      if (buf[offset + i].toInt().toChar() != magic[i]) return false
+    }
+    return true
+  }
+
+  fun importProdKeys(context: Context, uri: Uri, displayName: String?): Result<File> = runCatching {
+    val leafName = displayName?.substringAfterLast('/')?.trim()
+    if (!leafName.isNullOrEmpty() && !leafName.endsWith(".keys", ignoreCase = true)) {
+      error("请选择 .keys 格式的密钥文件（如 prod.keys）")
+    }
+    val reportedSize = queryFileSize(context, uri)
+    if (reportedSize > MAX_KEYS_BYTES) {
+      error("所选文件过大（超过 1 MiB），不是有效的 prod.keys")
+    }
+
+    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+      val out = ByteArrayOutputStream()
+      val buf = ByteArray(16 * 1024)
+      var total = 0L
+      while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        total += n
+        if (total > MAX_KEYS_BYTES) error("所选文件过大（超过 1 MiB），不是有效的 prod.keys")
+        out.write(buf, 0, n)
+      }
+      out.toByteArray()
+    } ?: error("无法读取所选文件")
+
     val text = bytes.toString(Charsets.UTF_8)
     val check = validateProdKeysText(text)
     if (!check.valid) error(check.error ?: "所选文件不是有效的 prod.keys")

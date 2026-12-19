@@ -259,9 +259,10 @@ private fun LauncherScreen(
 
   val pickKeysLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
     if (uri == null) return@rememberLauncherForActivityResult
+    val displayName = queryDisplayName(context, uri)
     busy = true
     scope.launch {
-      val result = withContext(Dispatchers.IO) { LauncherPaths.importProdKeys(context, uri) }
+      val result = withContext(Dispatchers.IO) { LauncherPaths.importProdKeys(context, uri, displayName) }
       busy = false
       result
         .onSuccess {
@@ -276,12 +277,22 @@ private fun LauncherScreen(
     if (uri == null) return@rememberLauncherForActivityResult
     when (val resolved = LauncherPaths.resolveDocumentPath(context, uri)) {
       is ResolvedPathResult.Readable -> {
+        val err = LauncherPaths.validateGameDump(resolved.path, isUpdate = false)
+        if (err != null) {
+          showFeedback(err)
+          return@rememberLauncherForActivityResult
+        }
         gamePath = resolved.path
         knownGameId = ""
         prefs.edit().putString("game_path", resolved.path).remove("game_id").apply()
         showFeedback("已选择游戏：${resolved.path.substringAfterLast('/')}")
       }
       is ResolvedPathResult.NeedsPermission -> {
+        val err = LauncherPaths.validateGameDump(resolved.path, isUpdate = false)
+        if (err != null) {
+          showFeedback(err)
+          return@rememberLauncherForActivityResult
+        }
         gamePath = resolved.path
         knownGameId = ""
         prefs.edit().putString("game_path", resolved.path).remove("game_id").apply()
@@ -297,11 +308,25 @@ private fun LauncherScreen(
     if (uri == null) return@rememberLauncherForActivityResult
     when (val resolved = LauncherPaths.resolveDocumentPath(context, uri)) {
       is ResolvedPathResult.Readable -> {
+        val err = LauncherPaths.validateGameDump(resolved.path, isUpdate = true)
+        if (err != null) {
+          showFeedback(err)
+          return@rememberLauncherForActivityResult
+        }
+        if (resolved.path == gamePath) {
+          showFeedback("更新包不能与游戏本体为同一个文件")
+          return@rememberLauncherForActivityResult
+        }
         updatePath = resolved.path
         prefs.edit().putString("update_path", resolved.path).apply()
         showFeedback("已选择游戏更新：${resolved.path.substringAfterLast('/')}")
       }
       is ResolvedPathResult.NeedsPermission -> {
+        val err = LauncherPaths.validateGameDump(resolved.path, isUpdate = true)
+        if (err != null) {
+          showFeedback(err)
+          return@rememberLauncherForActivityResult
+        }
         updatePath = resolved.path
         prefs.edit().putString("update_path", resolved.path).apply()
         showFeedback("已选择游戏更新，但需要授予「所有文件访问权限」才能读取")
@@ -338,11 +363,12 @@ private fun LauncherScreen(
 
   val importSaveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
     if (uri == null) return@rememberLauncherForActivityResult
+    val displayName = queryDisplayName(context, uri)
     busy = true
-    val sessionId = startProgress("正在导入存档", "准备解压...")
+    val sessionId = startProgress("正在导入存档", displayName ?: "准备读取...")
     scope.launch {
       val result = withContext(Dispatchers.IO) {
-        SaveManager.importZip(context, uri, knownGameId.ifBlank { null }) { detail, frac ->
+        SaveManager.importFile(context, uri, displayName, knownGameId.ifBlank { null }) { detail, frac ->
           updateProgress(sessionId, "正在导入存档", detail, frac)
         }
       }
@@ -350,25 +376,25 @@ private fun LauncherScreen(
       finishProgress(sessionId)
       busy = false
       result
-        .onSuccess { count -> showFeedback("已导入存档（$count 个文件）") }
+        .onSuccess { showFeedback("已导入存档") }
         .onFailure { showFeedback("导入存档失败：${it.message}") }
     }
   }
 
-  val exportSaveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+  val exportSaveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
     if (uri == null) return@rememberLauncherForActivityResult
     busy = true
-    val sessionId = startProgress("正在导出存档", "准备打包...")
+    val sessionId = startProgress("正在导出存档", "准备导出...")
     scope.launch {
       val result = withContext(Dispatchers.IO) {
-        SaveManager.exportZip(context, uri, knownGameId.ifBlank { null }) { detail, frac ->
+        SaveManager.exportFile(context, uri, knownGameId.ifBlank { null }) { detail, frac ->
           updateProgress(sessionId, "正在导出存档", detail, frac)
         }
       }
       finishProgress(sessionId)
       busy = false
       result
-        .onSuccess { count -> showFeedback("已导出存档（$count 个文件）") }
+        .onSuccess { showFeedback("已导出存档") }
         .onFailure { showFeedback("导出存档失败：${it.message}") }
     }
   }
@@ -725,7 +751,7 @@ private fun LauncherScreen(
               text = "导入 Mod (.zip)",
               enabled = !busy,
               onClick = {
-                runCatching { pickModLauncher.launch(arrayOf("application/zip", "*/*")) }
+                runCatching { pickModLauncher.launch(arrayOf("application/zip")) }
                   .onFailure { showFeedback("无法打开文件选择器：${it.message}") }
               },
             )
@@ -819,7 +845,7 @@ private fun LauncherScreen(
               text = "导入",
               enabled = !busy,
               onClick = {
-                runCatching { importSaveLauncher.launch(arrayOf("application/zip", "*/*")) }
+                runCatching { importSaveLauncher.launch(arrayOf("*/*")) }
                   .onFailure { showFeedback("无法打开文件选择器：${it.message}") }
               },
             )
@@ -827,7 +853,7 @@ private fun LauncherScreen(
               text = "导出",
               enabled = !busy && saveSummary.lastModifiedMs != null,
               onClick = {
-                runCatching { exportSaveLauncher.launch("library-party-save.zip") }
+                runCatching { exportSaveLauncher.launch("file") }
                   .onFailure { showFeedback("无法打开保存对话框：${it.message}") }
               },
             )
@@ -852,7 +878,7 @@ private fun LauncherScreen(
               text = "导入驱动 (.zip)",
               enabled = !busy,
               onClick = {
-                runCatching { pickDriverLauncher.launch(arrayOf("application/zip", "*/*")) }
+                runCatching { pickDriverLauncher.launch(arrayOf("application/zip")) }
                   .onFailure { showFeedback("无法打开文件选择器：${it.message}") }
               },
             )
