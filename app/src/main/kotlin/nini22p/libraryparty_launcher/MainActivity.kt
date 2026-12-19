@@ -60,8 +60,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
@@ -110,19 +116,6 @@ private data class ProgressDialogState(
   val detail: String,
   val fraction: Float? = null,
 )
-
-private val DISCLAIMER_TEXT: String = """
-1. 非商业与免费声明
-本启动器仅用于个人学习与技术交流，完全免费发布，严禁用于任何形式的商业用途、付费打包或倒卖。
-
-2. 游戏资源、Mod 与密钥说明
-本应用不包含任何游戏本体、游戏更新文件、汉化补丁/Mod 或 Nintendo Switch 系统密钥（prod.keys）。请使用您合法持有的正版游戏与主机自行导出的文件，原游戏版权归 AUGUST / ARIA / ENTERGRAM 及相关版权方所有。
-
-3. 开源许可
-本应用的底层运行环境基于开源项目 ScarletNX（GPL-3.0-or-later），相关代码遵循对应开源协议。
-
-继续使用即表示您已阅读并同意以上条款。
-""".trimIndent()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -399,8 +392,41 @@ private fun LauncherScreen(
         ),
         title = { Text("版权与免责声明") },
         text = {
+          val linkColor = MaterialTheme.colorScheme.primary
+          val linkStyles = TextLinkStyles(
+            style = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+          )
+          val annotatedDisclaimer = remember(linkColor) {
+            buildAnnotatedString {
+              append(
+                """
+1. 非商业与免费声明
+本启动器仅用于个人学习与技术交流，完全免费发布，严禁用于任何形式的商业用途、付费打包或倒卖。
+
+2. 游戏资源与密钥说明
+本应用不包含任何游戏本体、游戏更新文件或 Nintendo Switch 系统密钥（prod.keys）。请使用您合法持有的正版游戏与主机自行导出的文件，原游戏版权归 AUGUST / ARIA / ENTERGRAM 及相关版权方所有。
+
+3. 开源许可与项目地址
+本应用遵循 GNU General Public License v3.0 or later（GPL-3.0-or-later）开源，底层运行环境基于 ScarletNX：
+• 启动器仓库：
+                """.trimIndent(),
+              )
+              withLink(LinkAnnotation.Url("https://github.com/nini22P/library-party-launcher", linkStyles)) {
+                append("https://github.com/nini22P/library-party-launcher")
+              }
+              append("\n• ScarletNX 修改分支：")
+              withLink(LinkAnnotation.Url("https://github.com/nini22P/ScarletNX", linkStyles)) {
+                append("https://github.com/nini22P/ScarletNX")
+              }
+              append("\n• ScarletNX 原仓库：")
+              withLink(LinkAnnotation.Url("https://github.com/scarletnx/ScarletNX", linkStyles)) {
+                append("https://github.com/scarletnx/ScarletNX")
+              }
+              append("\n\n继续使用即表示您已阅读并同意以上条款。")
+            }
+          }
           Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-            Text(DISCLAIMER_TEXT, style = MaterialTheme.typography.bodySmall)
+            Text(annotatedDisclaimer, style = MaterialTheme.typography.bodySmall)
           }
         },
         confirmButton = {

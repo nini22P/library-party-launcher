@@ -39,7 +39,7 @@ object ScarletRunner {
       error("无法读取游戏文件：$dumpPath（请确认已授予所有文件访问权限）")
     }
     if (updatePath.isBlank() || !File(updatePath).canRead()) {
-      error("无法读取游戏更新文件：$updatePath（请先选择有效的更新包并授予存储权限）")
+      error("无法读取游戏更新文件：$updatePath（请先选择有效的更新文件并授予存储权限）")
     }
 
     val validKnownId = knownGameId?.takeIf { it.isNotBlank() && !it.contains('/') && !it.contains('\\') }
