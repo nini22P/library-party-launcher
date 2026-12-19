@@ -166,15 +166,32 @@ private fun LauncherScreen(
   val driverReady = systemVulkan.supported13 || selectedDriverId.isNotEmpty()
 
   var busy by remember { mutableStateOf(false) }
+  var progressSession by remember { mutableLongStateOf(0L) }
   var progressDialog by remember { mutableStateOf<ProgressDialogState?>(null) }
   var renamingModId by remember { mutableStateOf<String?>(null) }
   var renameInput by remember { mutableStateOf("") }
   var launchedGameAtMs by remember { mutableLongStateOf(0L) }
   var logText by remember { mutableStateOf("") }
 
-  fun updateProgress(title: String, detail: String, fraction: Float?) {
+  fun startProgress(title: String, detail: String): Long {
+    val id = progressSession + 1L
+    progressSession = id
+    progressDialog = ProgressDialogState(title = title, detail = detail)
+    return id
+  }
+
+  fun updateProgress(sessionId: Long, title: String, detail: String, fraction: Float?) {
     scope.launch(Dispatchers.Main) {
-      progressDialog = ProgressDialogState(title = title, detail = detail, fraction = fraction)
+      if (progressSession == sessionId) {
+        progressDialog = ProgressDialogState(title = title, detail = detail, fraction = fraction)
+      }
+    }
+  }
+
+  fun finishProgress(sessionId: Long) {
+    if (progressSession == sessionId) {
+      progressSession = sessionId + 1L
+      progressDialog = null
     }
   }
 
@@ -198,8 +215,35 @@ private fun LauncherScreen(
       if (event == Lifecycle.Event.ON_RESUME) {
         hasStoragePermission = LauncherPaths.hasAllFilesAccess(context)
         scope.launch {
-          saveSummary = withContext(Dispatchers.IO) {
-            SaveManager.inspect(context, knownGameId.ifBlank { null })
+          val gameId = knownGameId.ifBlank { null }
+          val (freshKeys, freshMods, freshSave, freshDrivers) = withContext(Dispatchers.IO) {
+            listOf(
+              LauncherPaths.inspectProdKeys(context),
+              ModManager.list(context, gameId),
+              SaveManager.inspect(context, gameId),
+              GpuDriverStore.list(context),
+            )
+          }
+          keysStatus = freshKeys as ProdKeysStatus
+          @Suppress("UNCHECKED_CAST")
+          val modList = freshMods as List<ModItem>
+          mods = modList
+          val validModIds = modList.map { it.id }.toSet()
+          val prunedEnabled = enabledModIds.intersect(validModIds)
+          if (prunedEnabled != enabledModIds) {
+            updateEnabledMods(prunedEnabled)
+          }
+          saveSummary = freshSave as SaveSummary
+          @Suppress("UNCHECKED_CAST")
+          val driverList = freshDrivers as List<GpuDriverItem>
+          drivers = driverList
+          if (selectedDriverId.isNotEmpty() && driverList.none { it.id == selectedDriverId }) {
+            selectedDriverId = if (!systemVulkan.supported13 && driverList.isNotEmpty()) driverList.first().id else ""
+            if (selectedDriverId.isEmpty()) {
+              prefs.edit().remove("gpu_driver").apply()
+            } else {
+              prefs.edit().putString("gpu_driver", selectedDriverId).apply()
+            }
           }
         }
         if (launchedGameAtMs > 0L) {
@@ -272,14 +316,14 @@ private fun LauncherScreen(
     if (uri == null) return@rememberLauncherForActivityResult
     val displayName = queryDisplayName(context, uri)
     busy = true
-    progressDialog = ProgressDialogState(title = "正在导入 Mod", detail = displayName ?: "准备解压...")
+    val sessionId = startProgress("正在导入 Mod", displayName ?: "准备解压...")
     scope.launch {
       val result = withContext(Dispatchers.IO) {
         ModManager.importZip(context, uri, displayName, knownGameId.ifBlank { null }) { detail, frac ->
-          updateProgress("正在导入 Mod", detail, frac)
+          updateProgress(sessionId, "正在导入 Mod", detail, frac)
         }
       }
-      progressDialog = null
+      finishProgress(sessionId)
       if (result.isSuccess) {
         val item = result.getOrThrow()
         mods = withContext(Dispatchers.IO) { ModManager.list(context, knownGameId.ifBlank { null }) }
@@ -295,15 +339,15 @@ private fun LauncherScreen(
   val importSaveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
     if (uri == null) return@rememberLauncherForActivityResult
     busy = true
-    progressDialog = ProgressDialogState(title = "正在导入存档", detail = "准备解压...")
+    val sessionId = startProgress("正在导入存档", "准备解压...")
     scope.launch {
       val result = withContext(Dispatchers.IO) {
         SaveManager.importZip(context, uri, knownGameId.ifBlank { null }) { detail, frac ->
-          updateProgress("正在导入存档", detail, frac)
+          updateProgress(sessionId, "正在导入存档", detail, frac)
         }
       }
       saveSummary = withContext(Dispatchers.IO) { SaveManager.inspect(context, knownGameId.ifBlank { null }) }
-      progressDialog = null
+      finishProgress(sessionId)
       busy = false
       result
         .onSuccess { count -> showFeedback("已导入存档（$count 个文件）") }
@@ -314,14 +358,14 @@ private fun LauncherScreen(
   val exportSaveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
     if (uri == null) return@rememberLauncherForActivityResult
     busy = true
-    progressDialog = ProgressDialogState(title = "正在导出存档", detail = "准备打包...")
+    val sessionId = startProgress("正在导出存档", "准备打包...")
     scope.launch {
       val result = withContext(Dispatchers.IO) {
         SaveManager.exportZip(context, uri, knownGameId.ifBlank { null }) { detail, frac ->
-          updateProgress("正在导出存档", detail, frac)
+          updateProgress(sessionId, "正在导出存档", detail, frac)
         }
       }
-      progressDialog = null
+      finishProgress(sessionId)
       busy = false
       result
         .onSuccess { count -> showFeedback("已导出存档（$count 个文件）") }
@@ -333,14 +377,14 @@ private fun LauncherScreen(
     if (uri == null) return@rememberLauncherForActivityResult
     val displayName = queryDisplayName(context, uri)
     busy = true
-    progressDialog = ProgressDialogState(title = "正在导入 GPU 驱动", detail = displayName ?: "准备解压...")
+    val sessionId = startProgress("正在导入 GPU 驱动", displayName ?: "准备解压...")
     scope.launch {
       val result = withContext(Dispatchers.IO) {
         GpuDriverStore.importZip(context, uri, displayName) { detail, frac ->
-          updateProgress("正在导入 GPU 驱动", detail, frac)
+          updateProgress(sessionId, "正在导入 GPU 驱动", detail, frac)
         }
       }
-      progressDialog = null
+      finishProgress(sessionId)
       busy = false
       result
         .onSuccess { item ->

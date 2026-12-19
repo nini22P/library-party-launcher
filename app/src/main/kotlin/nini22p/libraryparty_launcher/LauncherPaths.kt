@@ -63,8 +63,6 @@ object LauncherPaths {
   fun gpuDriversDir(context: Context): File =
     File(context.filesDir, ".local/share/scarletnx/gpu_drivers").apply { mkdirs() }
 
-  fun modsStoreDir(context: Context): File = File(dataDir(context), "mods").apply { mkdirs() }
-
   fun prodKeysFile(context: Context): File = File(context.filesDir, ".switch/prod.keys")
 
   fun lastRunLogFile(context: Context): File = File(dataDir(context), "state/last-run.log")
@@ -73,6 +71,9 @@ object LauncherPaths {
 
   fun gameModsDir(context: Context, gameId: String): File =
     File(recompiledDir(context), "$gameId/${gameId}_data/mods")
+
+  fun gameConfigIniFile(context: Context, gameId: String): File =
+    File(dataDir(context), "config/recompiled/$gameId/$gameId.ini")
 
   fun resolveDocumentPath(context: Context, uri: Uri): ResolvedPathResult {
     val candidate = resolveRawPath(context, uri)
