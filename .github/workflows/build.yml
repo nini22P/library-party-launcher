@@ -1,0 +1,80 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk/28.2.13676358
+      ANDROID_API: 24
+
+    steps:
+      - name: Checkout repository and ScarletNX submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build nasm meson ccache
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${ANDROID_NDK_ROOT##*/}" > /dev/null
+
+      - name: Cache ScarletNX CPM downloads
+        uses: actions/cache@v4
+        with:
+          path: ScarletNX/.cache/cpm
+          key: cpm-android-${{ hashFiles('ScarletNX/cpmfile.json', 'ScarletNX/.patch/**') }}
+          restore-keys: cpm-android-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-${{ github.sha }}
+          restore-keys: ccache-android-
+
+      - name: Build ScarletNX native stage (arm64-v8a)
+        env:
+          CCACHE_COMPILERCHECK: "string:${{ env.ANDROID_NDK_ROOT }}"
+          SNX_LTO: ${{ github.event_name != 'pull_request' && 'ON' || 'OFF' }}
+        run: |
+          chmod +x scripts/build-native.sh
+          scripts/build-native.sh "$PWD/build/native" arm64-v8a
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+          restore-keys: gradle-
+
+      - name: Build Android APKs (Debug + Unsigned Release)
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleRelease -x lintVitalRelease -Pscarletnx.stage="$PWD/build/native/stage"
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-party-launcher-arm64-v8a-debug
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Unsigned Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-party-launcher-arm64-v8a-release-unsigned
+          path: app/build/outputs/apk/release/*-unsigned.apk
