@@ -1,4 +1,4 @@
 [submodule "ScarletNX"]
 	path = ScarletNX
 	url = https://github.com/nini22P/ScarletNX.git
-	branch = sp
+	branch = lp
