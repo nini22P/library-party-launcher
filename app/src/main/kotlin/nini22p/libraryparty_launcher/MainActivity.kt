@@ -432,12 +432,20 @@ private fun LauncherScreen(
     topBar = {
       TopAppBar(
         title = {
-          Text(
-            text = "大图书馆的牧羊人 -Library Party- 启动器",
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
+          Column {
+            Text(
+              text = "大图书馆的牧羊人 -Library Party- 启动器",
+              style = MaterialTheme.typography.titleMedium,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = "v${BuildConfig.VERSION_NAME}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+            )
+          }
         },
         actions = {
           OutlinedIconButton(

@@ -4,7 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -62,19 +66,122 @@ jobs:
           key: gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
           restore-keys: gradle-
 
-      - name: Build Android APKs (Debug + Unsigned Release)
+      - name: Configure Android signing (if secrets provided)
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_STORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.jks
+            cat > key.properties <<EOF
+          storeFile=release.jks
+          storePassword=$ANDROID_STORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android Release APK
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug assembleRelease -x lintVitalRelease -Pscarletnx.stage="$PWD/build/native/stage"
+          ./gradlew assembleRelease -x lintVitalRelease -Pscarletnx.stage="$PWD/build/native/stage"
 
-      - name: Upload Debug APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: library-party-launcher-arm64-v8a-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: ${{ steps.signing.outputs.signed == 'true' && 'library-party-launcher-arm64-v8a-release' || 'library-party-launcher-arm64-v8a-release-unsigned' }}
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
 
-      - name: Upload Unsigned Release APK
-        uses: actions/upload-artifact@v4
+  release:
+    name: Release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get version and prepare tag name
+        id: tag_name
+        shell: bash
+        run: |
+          VERSION=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "Failed to extract versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          TAG_NAME="v${VERSION}"
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION (Tag: $TAG_NAME)"
+
+      - name: Check tag
+        uses: mukunku/tag-exists-action@v1.7.0
+        id: check-tag
         with:
-          name: library-party-launcher-arm64-v8a-release-unsigned
-          path: app/build/outputs/apk/release/*-unsigned.apk
+          tag: ${{ steps.tag_name.outputs.TAG_NAME }}
+
+      - name: Extract changelog
+        if: steps.check-tag.outputs.exists == 'false'
+        shell: bash
+        run: |
+          TAG="${{ steps.tag_name.outputs.TAG_NAME }}"
+          OUTPUT="CHANGELOG_${TAG}.md"
+          if [ -f CHANGELOG.md ]; then
+            awk -v title="## $TAG" '
+              $0 == title {found=1; next}
+              found && /^## / {exit}
+              found {lines[++n] = $0}
+              END {
+                while (n && lines[n] ~ /^[[:space:]]*$/) n--
+                for (i = 1; i <= n; i++) print lines[i]
+              }
+            ' CHANGELOG.md > "$OUTPUT"
+          else
+            : > "$OUTPUT"
+          fi
+
+      - name: Download release artifact
+        if: steps.check-tag.outputs.exists == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: library-party-launcher-arm64-v8a-release*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Rename APK and generate SHA256 checksums
+        if: steps.check-tag.outputs.exists == 'false'
+        shell: bash
+        run: |
+          TAG="${{ steps.tag_name.outputs.TAG_NAME }}"
+          cd artifacts
+          for apk in *.apk; do
+            if [[ "$apk" == *-unsigned.apk ]]; then
+              mv "$apk" "library-party-launcher-${TAG}-arm64-v8a-unsigned.apk"
+            else
+              mv "$apk" "library-party-launcher-${TAG}-arm64-v8a.apk"
+            fi
+          done
+          sha256sum *.apk > sha256.txt
+          echo "=== Checksum Content ==="
+          cat sha256.txt
+
+      - name: Create Draft Release
+        if: steps.check-tag.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag_name.outputs.TAG_NAME }}
+          body_path: CHANGELOG_${{ steps.tag_name.outputs.TAG_NAME }}.md
+          draft: true
+          prerelease: false
+          files: |
+            artifacts/*
